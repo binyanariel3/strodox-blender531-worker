@@ -1,0 +1,93 @@
+name: Build Blender 5.3.1 Cloud Worker (GHCR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'GHCR image tag (e.g. 5.3.1)'
+        required: false
+        default: '5.3.1'
+        type: string
+      blender_sha256:
+        description: 'Optional override for blender-5.3.1-linux-x64.tar.xz SHA-256 (auto-fetched from download.blender.org if blank)'
+        required: false
+        default: ''
+        type: string
+      push:
+        description: 'Push built linux/amd64 image to ghcr.io'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_SUBPATH: strodox-blender531-worker
+      BLENDER_MAJOR: '5.3'
+      BLENDER_VERSION: '5.3.1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR image reference
+        id: meta
+        run: |
+          OWNER_LOWER=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA=$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)
+          IMAGE_NAME="${REGISTRY}/${OWNER_LOWER}/${IMAGE_SUBPATH}"
+          echo "image_name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Resolve official Blender 5.3.1 Linux SHA-256
+        id: blender_sha
+        env:
+          INPUT_SHA: ${{ inputs.blender_sha256 }}
+        run: |
+          if [ -n "${INPUT_SHA}" ]; then
+            SHA="${INPUT_SHA}"
+          else
+            TARBALL="blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+            SHA_URL="https://download.blender.org/release/Blender${BLENDER_MAJOR}/blender-${BLENDER_VERSION}.sha256"
+            SHA=$(curl -fsSL "${SHA_URL}" | awk -v f="${TARBALL}" '$2 == f { print $1; exit }')
+          fi
+          if ! printf '%s' "${SHA}" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            echo "ERROR: Invalid or missing Blender SHA-256 checksum" >&2
+            exit 1
+          fi
+          echo "sha256=${SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved Blender ${BLENDER_VERSION} SHA-256: ${SHA}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: ${{ inputs.push }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/amd64 Blender 5.3.1 worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: scripts/cinema/cloud/docker
+          file: scripts/cinema/cloud/docker/Dockerfile
+          platforms: linux/amd64
+          push: ${{ inputs.push }}
+          tags: |
+            ${{ steps.meta.outputs.image_name }}:${{ inputs.image_tag }}
+            ${{ steps.meta.outputs.image_name }}:sha-${{ steps.meta.outputs.short_sha }}
+          build-args: |
+            BLENDER_MAJOR=${{ env.BLENDER_MAJOR }}
+            BLENDER_VERSION=${{ env.BLENDER_VERSION }}
+            BLENDER_SHA256=${{ steps.blender_sha.outputs.sha256 }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
